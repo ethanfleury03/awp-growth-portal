@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
+import { useAuth } from '@clerk/nextjs';
 import Link from 'next/link';
 import {
   DetailDrawer,
@@ -98,6 +99,9 @@ type BucketForm = {
 };
 
 const DEFAULT_BUCKET_COLOR = '#2f6f53';
+const PENDING_LEAD_DRAFT_KEY = 'awp:pending-lead-draft';
+const SIGN_IN_PATH = '/sign-in?redirect_url=/launch';
+const AUTH_EXPIRED_MESSAGE = 'Your session expired. Sending you back through sign-in so this lead can be saved.';
 
 function contextForLead(lead: Lead) {
   return parseJsonSafely<Record<string, unknown>>(lead.lead_context_json || '') || {};
@@ -149,6 +153,7 @@ function compactLabel(value: string) {
 }
 
 export function LeadPipelineBoard() {
+  const { getToken, isLoaded: authLoaded, isSignedIn } = useAuth();
   const [leads, setLeads] = useState<Lead[]>([]);
   const [buckets, setBuckets] = useState<Bucket[]>([]);
   const [loading, setLoading] = useState(true);
@@ -164,20 +169,66 @@ export function LeadPipelineBoard() {
     color: DEFAULT_BUCKET_COLOR,
   });
 
+  function savePendingDraft(nextDraft: LeadDraft | null = draft) {
+    if (!nextDraft || typeof window === 'undefined') return;
+    try {
+      window.sessionStorage.setItem(PENDING_LEAD_DRAFT_KEY, JSON.stringify(nextDraft));
+    } catch {
+      /* Best effort only. */
+    }
+  }
+
+  function redirectToSignIn(loginUrl?: unknown) {
+    if (typeof window === 'undefined') return;
+    window.location.assign(typeof loginUrl === 'string' && loginUrl ? loginUrl : SIGN_IN_PATH);
+  }
+
+  function handleUnauthorized(nextDraft: LeadDraft | null = draft, loginUrl?: unknown) {
+    savePendingDraft(nextDraft);
+    setError(AUTH_EXPIRED_MESSAGE);
+    window.setTimeout(() => redirectToSignIn(loginUrl), 500);
+  }
+
+  async function refreshAuthBeforeMutation() {
+    if (!authLoaded || !isSignedIn) return;
+    try {
+      await getToken({ skipCache: true });
+    } catch {
+      // The following API request will surface a 401 if the session cannot refresh.
+    }
+  }
+
+  async function readJson(response: Response) {
+    return (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  }
+
+  function errorMessage(json: Record<string, unknown>, fallback: string) {
+    return typeof json.error === 'string' && json.error.trim() ? json.error : fallback;
+  }
+
+  function arrayField<T>(json: Record<string, unknown>, key: string): T[] {
+    const value = json[key];
+    return Array.isArray(value) ? (value as T[]) : [];
+  }
+
   async function load() {
     setLoading(true);
     setError('');
     try {
       const [leadResponse, bucketResponse] = await Promise.all([
-        fetch('/api/leads?limit=300', { cache: 'no-store' }),
-        fetch('/api/buckets', { cache: 'no-store' }),
+        fetch('/api/leads?limit=300', { cache: 'no-store', credentials: 'same-origin' }),
+        fetch('/api/buckets', { cache: 'no-store', credentials: 'same-origin' }),
       ]);
-      const leadJson = await leadResponse.json();
-      const bucketJson = await bucketResponse.json();
-      if (!leadResponse.ok) throw new Error(leadJson.error || 'Failed to load pipeline');
-      if (!bucketResponse.ok) throw new Error(bucketJson.error || 'Failed to load buckets');
-      setLeads(leadJson.leads || []);
-      setBuckets(bucketJson.buckets || []);
+      const leadJson = await readJson(leadResponse);
+      const bucketJson = await readJson(bucketResponse);
+      if (leadResponse.status === 401 || bucketResponse.status === 401) {
+        handleUnauthorized(null, leadJson.loginUrl || bucketJson.loginUrl);
+        return;
+      }
+      if (!leadResponse.ok) throw new Error(errorMessage(leadJson, 'Failed to load pipeline'));
+      if (!bucketResponse.ok) throw new Error(errorMessage(bucketJson, 'Failed to load buckets'));
+      setLeads(arrayField<Lead>(leadJson, 'leads'));
+      setBuckets(arrayField<Bucket>(bucketJson, 'buckets'));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load pipeline');
     } finally {
@@ -187,6 +238,21 @@ export function LeadPipelineBoard() {
 
   useEffect(() => {
     load();
+    // Pipeline data loads once on mount; manual refreshes call load() directly.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const raw = window.sessionStorage.getItem(PENDING_LEAD_DRAFT_KEY);
+      if (!raw) return;
+      const restoredDraft = JSON.parse(raw) as LeadDraft;
+      window.sessionStorage.removeItem(PENDING_LEAD_DRAFT_KEY);
+      setDraft(restoredDraft);
+    } catch {
+      window.sessionStorage.removeItem(PENDING_LEAD_DRAFT_KEY);
+    }
   }, []);
 
   const stages = useMemo(
@@ -260,13 +326,19 @@ export function LeadPipelineBoard() {
     setLeads((current) => current.map((lead) => (lead.id === leadId ? { ...lead, status } : lead)));
     setSaving(true);
     try {
+      await refreshAuthBeforeMutation();
       const response = await fetch('/api/leads', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
         body: JSON.stringify({ id: leadId, status }),
       });
-      const json = await response.json();
-      if (!response.ok) throw new Error(json.error || 'Failed to update lead stage');
+      const json = await readJson(response);
+      if (response.status === 401) {
+        handleUnauthorized(null, json.loginUrl);
+        return;
+      }
+      if (!response.ok) throw new Error(errorMessage(json, 'Failed to update lead stage'));
     } catch (err) {
       setLeads(previous);
       setError(err instanceof Error ? err.message : 'Failed to update lead stage');
@@ -287,11 +359,17 @@ export function LeadPipelineBoard() {
     setError('');
 
     try {
+      await refreshAuthBeforeMutation();
       const response = await fetch(`/api/leads?id=${encodeURIComponent(lead.id)}`, {
         method: 'DELETE',
+        credentials: 'same-origin',
       });
-      const json = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(json.error || 'Failed to delete lead');
+      const json = await readJson(response);
+      if (response.status === 401) {
+        handleUnauthorized(null, json.loginUrl);
+        return;
+      }
+      if (!response.ok) throw new Error(errorMessage(json, 'Failed to delete lead'));
     } catch (err) {
       setLeads(previous);
       setError(err instanceof Error ? err.message : 'Failed to delete lead');
@@ -311,9 +389,11 @@ export function LeadPipelineBoard() {
     setSaving(true);
     setError('');
     try {
+      await refreshAuthBeforeMutation();
       const response = await fetch('/api/leads', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
         body: JSON.stringify({
           customer_name: draft.customer_name,
           customer_email: draft.customer_email,
@@ -331,8 +411,13 @@ export function LeadPipelineBoard() {
           estimated_value_cents: Math.round(Number(draft.estimated_value || 0) * 100),
         }),
       });
-      const json = await response.json();
-      if (!response.ok) throw new Error(json.error || 'Failed to save lead');
+      const json = await readJson(response);
+      if (response.status === 401) {
+        handleUnauthorized(draft, json.loginUrl);
+        return;
+      }
+      if (!response.ok) throw new Error(errorMessage(json, 'Failed to save lead'));
+      if (typeof window !== 'undefined') window.sessionStorage.removeItem(PENDING_LEAD_DRAFT_KEY);
       setDraft(null);
       await load();
     } catch (err) {
@@ -352,17 +437,23 @@ export function LeadPipelineBoard() {
     setSaving(true);
     setError('');
     try {
+      await refreshAuthBeforeMutation();
       const response = await fetch('/api/buckets', {
         method: bucketForm.id ? 'PUT' : 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
         body: JSON.stringify({
           id: bucketForm.id,
           title,
           color: bucketForm.color,
         }),
       });
-      const json = await response.json();
-      if (!response.ok) throw new Error(json.error || 'Failed to save bucket');
+      const json = await readJson(response);
+      if (response.status === 401) {
+        handleUnauthorized(null, json.loginUrl);
+        return;
+      }
+      if (!response.ok) throw new Error(errorMessage(json, 'Failed to save bucket'));
       resetBucketForm();
       await load();
     } catch (err) {
@@ -381,14 +472,21 @@ export function LeadPipelineBoard() {
     setSaving(true);
     setError('');
     try {
+      await refreshAuthBeforeMutation();
       const response = await fetch('/api/buckets', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
         body: JSON.stringify({ order }),
       });
-      const json = await response.json();
-      if (!response.ok) throw new Error(json.error || 'Failed to reorder buckets');
-      setBuckets(json.buckets || buckets);
+      const json = await readJson(response);
+      if (response.status === 401) {
+        handleUnauthorized(null, json.loginUrl);
+        return;
+      }
+      if (!response.ok) throw new Error(errorMessage(json, 'Failed to reorder buckets'));
+      const nextBuckets = arrayField<Bucket>(json, 'buckets');
+      setBuckets(nextBuckets.length ? nextBuckets : buckets);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to reorder buckets');
     } finally {
@@ -407,12 +505,17 @@ export function LeadPipelineBoard() {
     setSaving(true);
     setError('');
     try {
+      await refreshAuthBeforeMutation();
       const response = await fetch(
         `/api/buckets?id=${encodeURIComponent(bucket.id)}&moveTo=${encodeURIComponent(target.id)}`,
-        { method: 'DELETE' },
+        { method: 'DELETE', credentials: 'same-origin' },
       );
-      const json = await response.json();
-      if (!response.ok) throw new Error(json.error || 'Failed to delete bucket');
+      const json = await readJson(response);
+      if (response.status === 401) {
+        handleUnauthorized(null, json.loginUrl);
+        return;
+      }
+      if (!response.ok) throw new Error(errorMessage(json, 'Failed to delete bucket'));
       resetBucketForm();
       await load();
     } catch (err) {

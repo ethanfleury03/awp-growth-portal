@@ -109,7 +109,10 @@ export default clerkMiddleware(
     if (!userId) {
       const url = req.nextUrl.clone();
       if (url.pathname.startsWith('/api/')) {
-        return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+        return NextResponse.json(
+          { error: 'Unauthorized', loginUrl: getGatewayLoginUrl() },
+          { status: 401 },
+        );
       }
       return NextResponse.redirect(getGatewayLoginUrl(), 307);
     }
